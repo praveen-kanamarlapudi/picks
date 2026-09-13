@@ -18,23 +18,30 @@ struct GridView: View {
                 .padding(2)
             }
             .scrollIndicators(.visible)
-            .onChange(of: model.current?.tileID) { _, id in
-                if let id { proxy.scrollTo(id, anchor: .center) }
+            .onAppear { scrollToCurrent(proxy) }
+            .onChange(of: model.current?.tileID) { _, _ in
+                scrollToCurrent(proxy)
             }
         }
         .background(Theme.bg)
         .background(AlwaysShowScrollers())
     }
 
+    private func scrollToCurrent(_ proxy: ScrollViewProxy) {
+        guard let id = model.current?.tileID else { return }
+        proxy.scrollTo(id, anchor: .center)
+        // LazyVGrid often ignores the first scrollTo until ids are registered.
+        DispatchQueue.main.async {
+            proxy.scrollTo(id, anchor: .center)
+        }
+    }
+
     private func tile(_ photo: PhotoRecord) -> some View {
         let on = photo.id == model.current?.id
         let starred = model.isShortlisted(photo)
         return Button {
-            if photo.id == model.current?.id {
-                model.showGrid = false
-            } else {
-                model.selectPhoto(photo)
-            }
+            model.selectPhoto(photo)
+            model.showGrid = false
         } label: {
             ZStack(alignment: .topTrailing) {
                 ThumbView(
