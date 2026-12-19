@@ -62,6 +62,10 @@ final class AppModel {
     var exportCopied = false
     var cloudState: CloudFileState = .local
     var showGrid = false
+    var gridColumns: Int = {
+        let n = UserDefaults.standard.integer(forKey: "picks.gridColumns")
+        return min(max(n == 0 ? 6 : n, 3), 12)
+    }()
     var toast = ""
 
     private enum EditUndo {
@@ -499,6 +503,14 @@ final class AppModel {
 
     func toggleGrid() {
         showGrid.toggle()
+    }
+
+    func adjustGridColumns(_ delta: Int) {
+        let next = min(max(gridColumns + delta, 3), 12)
+        guard next != gridColumns else { return }
+        gridColumns = next
+        UserDefaults.standard.set(next, forKey: "picks.gridColumns")
+        showToast("\(next) across")
     }
 
     func selectPhoto(_ photo: PhotoRecord) {

@@ -30,16 +30,17 @@ struct ThumbView: View {
                 image = nil
                 return
             }
+            if let cacheDir, let hit = Thumbnailer.memoryTile(cacheDir: cacheDir, key: cacheKey) {
+                image = hit
+                return
+            }
             image = nil
-            let key = cacheKey
-            let dir = cacheDir
-            let loaded = await Task.detached(priority: .utility) {
-                if let dir, !key.isEmpty {
-                    return Thumbnailer.cached(from: url, cacheDir: dir, key: key)
-                }
-                return Thumbnailer.thumbnail(from: url)
-            }.value
-            image = loaded
+            // SwiftUI cancels this task when the tile scrolls away, which drops its decode.
+            let loaded = await Thumbnailer.tile(from: url, cacheDir: cacheDir, key: cacheKey)
+            // A cancelled task must not overwrite what a newer task for this tile showed.
+            if !Task.isCancelled {
+                image = loaded
+            }
         }
     }
 }

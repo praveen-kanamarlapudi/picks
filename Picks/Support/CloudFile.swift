@@ -27,6 +27,16 @@ public enum CloudFile: Sendable {
         return .remote
     }
 
+    /// True when the file is a cloud placeholder whose bytes are not on this Mac yet.
+    /// This is a plain `stat`, so it is cheap enough for every grid tile. `state(of:)` asks
+    /// the File Provider daemon instead, and a dozen concurrent calls to it hung for over
+    /// ten minutes in testing.
+    public static func isDataless(_ url: URL) -> Bool {
+        var info = stat()
+        guard stat(url.path, &info) == 0 else { return false }
+        return info.st_flags & UInt32(SF_DATALESS) != 0
+    }
+
     /// Hydrate this file only. Never walk the dump.
     @discardableResult
     public static func requestDownload(_ url: URL) -> CloudFileState {

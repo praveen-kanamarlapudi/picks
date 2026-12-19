@@ -49,13 +49,18 @@ struct RootView: View {
                 ReviewView()
             }
         }
+        // Theme's colors only work on a light background. Following the Mac into dark mode
+        // turned the header material and pickers gray and made the header text unreadable.
+        .preferredColorScheme(.light)
         .background(WindowAccessor())
         .sheet(isPresented: Binding(
             get: { model.showingExport },
             set: { model.showingExport = $0 }
         )) {
+            // A sheet is a separate presentation, so it needs its own pin.
             ExportSheet()
                 .environment(model)
+                .preferredColorScheme(.light)
         }
         .alert("Picks", isPresented: Binding(
             get: { model.errorText != nil },

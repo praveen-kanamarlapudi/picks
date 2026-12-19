@@ -393,8 +393,8 @@
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
-				B8C4DB2DB8263FAC3D0C13E9 /* Picks */,
 				D65B9E06A66875620EA11316 /* PicksCore */,
+				B8C4DB2DB8263FAC3D0C13E9 /* Picks */,
 				B5D06143664CCE17C2455409 /* PicksTests */,
 			);
 		};

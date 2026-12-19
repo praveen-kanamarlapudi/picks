@@ -4,7 +4,9 @@ import SwiftUI
 struct GridView: View {
     @Environment(AppModel.self) private var model
 
-    private let columns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 6)
+    private var columns: [GridItem] {
+        Array(repeating: GridItem(.flexible(), spacing: 2), count: model.gridColumns)
+    }
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -20,6 +22,9 @@ struct GridView: View {
             .scrollIndicators(.visible)
             .onAppear { scrollToCurrent(proxy) }
             .onChange(of: model.current?.tileID) { _, _ in
+                scrollToCurrent(proxy)
+            }
+            .onChange(of: model.gridColumns) { _, _ in
                 scrollToCurrent(proxy)
             }
         }
@@ -58,18 +63,20 @@ struct GridView: View {
                         .background(Theme.gold, in: Circle())
                         .padding(6)
                 }
-                VStack {
-                    Spacer()
-                    HStack {
-                        Text(photo.photoID)
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.white) // on photo, keep white
-                            .lineLimit(1)
+                if model.gridColumns <= 8 {
+                    VStack {
                         Spacer()
+                        HStack {
+                            Text(photo.photoID)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(.white) // on photo, keep white
+                                .lineLimit(1)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 5)
+                        .background(LinearGradient(colors: [.clear, .black.opacity(0.78)], startPoint: .top, endPoint: .bottom))
                     }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 5)
-                    .background(LinearGradient(colors: [.clear, .black.opacity(0.78)], startPoint: .top, endPoint: .bottom))
                 }
             }
             .aspectRatio(4 / 3, contentMode: .fit)

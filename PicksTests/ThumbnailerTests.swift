@@ -1,5 +1,7 @@
 import AppKit
 import ImageIO
+import os
+import UniformTypeIdentifiers
 import XCTest
 @testable import PicksCore
 
@@ -20,21 +22,42 @@ final class ThumbnailerTests: XCTestCase {
         XCTAssertLessThanOrEqual(max(thumb.size.width, thumb.size.height), 256 + 1)
     }
 
-    func testCacheRoundTrip() throws {
+    /// Camera JPEGs carry a ~160 px thumbnail. A tile must not use it and come out blurry.
+    func testTileIgnoresEmbeddedThumbnailSmallerThanTheTile() throws {
+        let url = try makeJPEG(width: 2400, height: 1800, embedThumbnail: true)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let src = try XCTUnwrap(CGImageSourceCreateWithURL(url as CFURL, nil))
+        let embedded = try XCTUnwrap(CGImageSourceCreateThumbnailAtIndex(src, 0, [
+            kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+            kCGImageSourceThumbnailMaxPixelSize: 256
+        ] as CFDictionary))
+        XCTAssertLessThan(max(embedded.width, embedded.height), 256, "fixture should embed a small thumbnail")
+
+        let tile = try XCTUnwrap(Thumbnailer.tileImage(from: url, maxPixel: 256))
+        XCTAssertEqual(max(tile.width, tile.height), 256)
+    }
+
+    func testTileIsCachedOnDiskAndReadBackWithoutTheSource() async throws {
         let big = try makeJPEG(width: 800, height: 600)
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("thumbs-\(UUID().uuidString)")
         defer {
             try? FileManager.default.removeItem(at: big)
             try? FileManager.default.removeItem(at: dir)
         }
-        let first = try XCTUnwrap(Thumbnailer.cached(from: big, cacheDir: dir, key: "abc", maxPixel: 128))
-        XCTAssertLessThanOrEqual(max(first.size.width, first.size.height), 128 + 1)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent("abc.jpg").path))
-        let second = try XCTUnwrap(Thumbnailer.cached(from: big, cacheDir: dir, key: "abc", maxPixel: 128))
-        XCTAssertEqual(second.size.width, first.size.width, accuracy: 1)
+        let first = await Thumbnailer.tile(from: big, cacheDir: dir, key: "a/b", maxPixel: 128)
+        let made = try XCTUnwrap(first)
+        XCTAssertLessThanOrEqual(max(made.size.width, made.size.height), 128 + 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent("a_b.jpg").path))
+
+        try FileManager.default.removeItem(at: big)
+        Thumbnailer.clearMemory()
+        let second = await Thumbnailer.tile(from: big, cacheDir: dir, key: "a/b", maxPixel: 128)
+        let fromDisk = try XCTUnwrap(second)
+        XCTAssertEqual(fromDisk.size.width, made.size.width, accuracy: 1)
+        XCTAssertNotNil(Thumbnailer.memoryTile(cacheDir: dir, key: "a/b"))
     }
 
-    func testMemoryCacheDoesNotBleedAcrossEvents() throws {
+    func testMemoryCacheDoesNotBleedAcrossEvents() async throws {
         let a = try makeJPEG(width: 400, height: 300, color: .red)
         let b = try makeJPEG(width: 400, height: 300, color: .blue)
         let dirA = FileManager.default.temporaryDirectory.appendingPathComponent("thumbs-a-\(UUID().uuidString)")
@@ -45,24 +68,124 @@ final class ThumbnailerTests: XCTestCase {
             try? FileManager.default.removeItem(at: dirA)
             try? FileManager.default.removeItem(at: dirB)
         }
-        let fromA = try XCTUnwrap(Thumbnailer.cached(from: a, cacheDir: dirA, key: "1", maxPixel: 64))
-        let fromB = try XCTUnwrap(Thumbnailer.cached(from: b, cacheDir: dirB, key: "1", maxPixel: 64))
+        let tileA = await Thumbnailer.tile(from: a, cacheDir: dirA, key: "1", maxPixel: 64)
+        let tileB = await Thumbnailer.tile(from: b, cacheDir: dirB, key: "1", maxPixel: 64)
+        let fromA = try XCTUnwrap(tileA)
+        let fromB = try XCTUnwrap(tileB)
         XCTAssertNotEqual(fromA.tiffRepresentation, fromB.tiffRepresentation)
-        let againA = try XCTUnwrap(Thumbnailer.cached(from: a, cacheDir: dirA, key: "1", maxPixel: 64))
+        let tileAgain = await Thumbnailer.tile(from: a, cacheDir: dirA, key: "1", maxPixel: 64)
+        let againA = try XCTUnwrap(tileAgain)
         XCTAssertEqual(againA.tiffRepresentation, fromA.tiffRepresentation)
     }
 
-    private func makeJPEG(width: Int, height: Int, color: NSColor = .gray) throws -> URL {
+    /// A regular file counted as dataless would send every tile to the slow download lane.
+    func testRegularAndMissingFilesAreNotDataless() throws {
+        let file = try makeJPEG(width: 10, height: 10)
+        defer { try? FileManager.default.removeItem(at: file) }
+        XCTAssertFalse(CloudFile.isDataless(file))
+        XCTAssertFalse(CloudFile.isDataless(file.appendingPathExtension("missing")))
+    }
+
+    // MARK: - ThumbQueue
+
+    func testQueueNeverRunsMoreThanItsWidth() async {
+        let queue = ThumbQueue(width: 2)
+        let load = OSAllocatedUnfairLock(initialState: (now: 0, peak: 0))
+        let results = await withTaskGroup(of: Int?.self, returning: [Int].self) { group in
+            for i in 0..<8 {
+                group.addTask {
+                    await queue.run {
+                        load.withLock { $0.now += 1; $0.peak = max($0.peak, $0.now) }
+                        Thread.sleep(forTimeInterval: 0.02)
+                        load.withLock { $0.now -= 1 }
+                        return i
+                    }
+                }
+            }
+            var done: [Int] = []
+            for await value in group { if let value { done.append(value) } }
+            return done
+        }
+        XCTAssertEqual(results.sorted(), Array(0..<8))
+        XCTAssertLessThanOrEqual(load.withLock { $0.peak }, 2)
+    }
+
+    func testQueueRunsNewestRequestFirst() async throws {
+        let queue = ThumbQueue(width: 1)
+        let (blocker, release) = try await occupy(queue)
+        let order = OSAllocatedUnfairLock(initialState: [String]())
+        var waiting: [Task<Int?, Never>] = []
+        for name in ["first", "second", "third"] {
+            waiting.append(Task { await queue.run { order.withLock { $0.append(name) }; return 1 } })
+            let expected = waiting.count
+            try await waitUntil { queue.pendingCount == expected }
+        }
+        release()
+        _ = await blocker.value
+        for task in waiting { _ = await task.value }
+        XCTAssertEqual(order.withLock { $0 }, ["third", "second", "first"])
+    }
+
+    func testCancelledRequestIsDroppedWithoutRunning() async throws {
+        let queue = ThumbQueue(width: 1)
+        let (blocker, release) = try await occupy(queue)
+        let ran = OSAllocatedUnfairLock(initialState: false)
+        let request = Task { await queue.run { ran.withLock { $0 = true }; return 1 } }
+        try await waitUntil { queue.pendingCount == 1 }
+
+        request.cancel()
+        let result = await request.value
+        XCTAssertNil(result)
+        XCTAssertEqual(queue.pendingCount, 0)
+
+        release()
+        _ = await blocker.value
+        XCTAssertFalse(ran.withLock { $0 })
+    }
+
+    /// Fills the queue's only slot until `release` is called.
+    private func occupy(_ queue: ThumbQueue) async throws -> (Task<Int?, Never>, @Sendable () -> Void) {
+        let gate = DispatchSemaphore(value: 0)
+        let started = OSAllocatedUnfairLock(initialState: false)
+        let blocker = Task {
+            await queue.run {
+                started.withLock { $0 = true }
+                gate.wait()
+                return 0
+            }
+        }
+        try await waitUntil { started.withLock { $0 } }
+        return (blocker, { gate.signal() })
+    }
+
+    private func waitUntil(timeout: TimeInterval = 2, _ condition: () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() {
+            guard Date() < deadline else {
+                XCTFail("Timed out waiting for condition")
+                return
+            }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+    }
+
+    private func makeJPEG(
+        width: Int,
+        height: Int,
+        color: NSColor = .gray,
+        embedThumbnail: Bool = false
+    ) throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("big-\(UUID().uuidString).jpg")
         let image = NSImage(size: NSSize(width: width, height: height))
         image.lockFocus()
         color.setFill()
         NSBezierPath(rect: NSRect(x: 0, y: 0, width: width, height: height)).fill()
         image.unlockFocus()
-        let tiff = try XCTUnwrap(image.tiffRepresentation)
-        let rep = try XCTUnwrap(NSBitmapImageRep(data: tiff))
-        let data = try XCTUnwrap(rep.representation(using: .jpeg, properties: [:]))
-        try data.write(to: url)
+        var rect = NSRect(x: 0, y: 0, width: width, height: height)
+        let cg = try XCTUnwrap(image.cgImage(forProposedRect: &rect, context: nil, hints: nil))
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, cg, [kCGImageDestinationEmbedThumbnail: embedThumbnail] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
         return url
     }
 }

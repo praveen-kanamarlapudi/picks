@@ -328,6 +328,7 @@ struct ReviewView: View {
         HStack(spacing: 16) {
             if model.showGrid {
                 keycap("G", "loupe")
+                keycap("+ −", "more / less")
                 keycap("pgup pgdn", "jump")
                 keycap("space", model.viewMode == .shortlist ? "remove" : "add")
                 keycap("X", model.viewMode == .shortlist ? "remove" : "pass")
@@ -465,6 +466,17 @@ struct ReviewView: View {
 
         let ch = event.charactersIgnoringModifiers?.lowercased()
 
+        if model.showGrid {
+            if ch == "=" || ch == "+" || ch == "]" {
+                model.adjustGridColumns(1)
+                return true
+            }
+            if ch == "-" || ch == "[" {
+                model.adjustGridColumns(-1)
+                return true
+            }
+        }
+
         // Hold-repeat is for pan / skimming only.
         if event.isARepeat {
             if zoom.isZoomed, [123, 124, 125, 126].contains(event.keyCode) {
@@ -495,8 +507,8 @@ struct ReviewView: View {
         }
         if model.showGrid {
             switch event.keyCode {
-            case 116: model.go(-18); return true // page up
-            case 121: model.go(18); return true  // page down
+            case 116: model.go(-model.gridColumns * 3); return true // page up
+            case 121: model.go(model.gridColumns * 3); return true  // page down
             case 115: model.go(-model.index); return true // home
             case 119: model.go(model.photos.count); return true // end
             default: break
