@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import ImageIO
 import os
+import QuickLookThumbnailing
 import UniformTypeIdentifiers
 
 /// Small stills for grid / filmstrip. Never returns a full-resolution original.
@@ -12,9 +13,24 @@ public enum Thumbnailer: Sendable {
         decode(from: source, maxPixel: maxPixel).map(nsImage)
     }
 
-    /// Full-resolution still, EXIF/TIFF orientation applied — same upright result as Preview.
-    public static func previewImage(from source: URL) -> NSImage? {
-        decode(from: source, maxPixel: nil).map(nsImage)
+    /// Render the original at the physical pixel size it occupies, or at native
+    /// resolution for zoom. Never reuse a grid thumbnail as the final image.
+    public static func previewImage(from source: URL, fitting pixels: CGSize? = nil) -> NSImage? {
+        decode(from: source, maxPixel: nil, fitting: pixels).map(nsImage)
+    }
+
+    /// Ask ImageIO for the embedded first frame without requesting a full render.
+    public static func cameraPreview(from source: URL) -> NSImage? {
+        guard let src = CGImageSourceCreateWithURL(source as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: false,
+                kCGImageSourceCreateThumbnailFromImageIfAbsent: false,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 3072,
+                kCGImageSourceShouldCacheImmediately: true
+              ] as CFDictionary),
+              max(cg.width, cg.height) >= 1024 else { return nil }
+        return nsImage(cg)
     }
 
     /// A tile that is already in memory, so a tile scrolling back into view shows at once
@@ -24,39 +40,85 @@ public enum Thumbnailer: Sendable {
         return ThumbMemory.shared.image(for: CacheEntry(dir: cacheDir, key: key).memoryKey)
     }
 
-    /// A grid or filmstrip tile: memory cache, then disk cache, then a decode.
-    ///
-    /// Cached tiles never wait for decodes. Decodes wait in a `ThumbQueue`, and files that
-    /// are still only in Drive get their own lane, so one slow download does not hold up
-    /// tiles whose files are on disk. If the calling task is cancelled before its decode
-    /// starts (the tile scrolled away), the decode is dropped and this returns nil.
+    /// Opening a placeholder with ImageIO can download the entire RAW. Ask the File
+    /// Provider for its thumbnail through Quick Look before falling back to that read.
     public static func tile(
         from source: URL,
         cacheDir: URL?,
         key: String,
-        maxPixel: Int = gridPixel
+        maxPixel: Int = gridPixel,
+        allowOriginalRead: Bool = true
     ) async -> NSImage? {
+        await tile(from: source, cacheDir: cacheDir, key: key, maxPixel: maxPixel,
+                   allowOriginalRead: allowOriginalRead,
+                   isDataless: CloudFile.isDataless, cloudThumbnail: quickLookThumbnail)
+    }
+
+    static func tile(
+        from source: URL,
+        cacheDir: URL?,
+        key: String,
+        maxPixel: Int = gridPixel,
+        allowOriginalRead: Bool = true,
+        isDataless: @Sendable (URL) -> Bool,
+        cloudThumbnail: @Sendable (URL, Int) async -> CGImage?
+    ) async -> NSImage? {
+        guard !Task.isCancelled else { return nil }
         let entry = key.isEmpty ? nil : cacheDir.map { CacheEntry(dir: $0, key: key) }
-        if let entry, let hit = ThumbMemory.shared.image(for: entry.memoryKey) { return hit }
+        if let entry, let hit = readCache(entry) { return hit }
 
-        // A small cache read and a stat, never a Drive download, so this skips the queue.
-        let lookup = await Task.detached(priority: .userInitiated) { () -> (cached: NSImage?, remote: Bool) in
-            if let entry, let cached = readCache(entry) { return (cached, false) }
-            return (nil, CloudFile.isDataless(source))
-        }.value
-        if let cached = lookup.cached { return cached }
+        let remote = isDataless(source)
+        if remote || !allowOriginalRead {
+            // Drive can return a smaller, cropped preview. Keep it separate so that
+            // once the original is on disk, the next request makes a proper tile.
+            let preview = entry?.cloudPreview
+            if let preview, let hit = readCache(preview) { return hit }
+            guard remote, !Task.isCancelled else { return nil }
+            if let cg = await cloudThumbnail(source, maxPixel) {
+                guard !Task.isCancelled else { return nil }
+                return cache(cg, entry: preview)
+            }
+        }
 
-        let lane = lookup.remote ? ThumbQueue.downloads : ThumbQueue.decodes
+        // The loupe is already opening the original in parallel. A placeholder
+        // there should never trigger a second read or delay the full image.
+        guard allowOriginalRead, !Task.isCancelled else { return nil }
+        let lane = remote ? ThumbQueue.downloads : ThumbQueue.decodes
         return await lane.run { () -> NSImage? in
             if let entry, let hit = ThumbMemory.shared.image(for: entry.memoryKey) { return hit }
-            guard let cg = tileImage(from: source, maxPixel: maxPixel) else { return nil }
-            let image = nsImage(cg)
-            if let entry {
-                ThumbMemory.shared.store(image, for: entry.memoryKey)
-                writeCache(cg, to: entry.file)
+            guard let cg = tileImage(from: source, maxPixel: maxPixel) else {
+                return entry.flatMap { readCache($0.cloudPreview) }
             }
-            return image
+            return cache(cg, entry: entry)
         }
+    }
+
+    private static func quickLookThumbnail(_ url: URL, maxPixel: Int) async -> CGImage? {
+        let request = QLThumbnailGenerator.Request(
+            fileAt: url, size: CGSize(width: maxPixel, height: maxPixel),
+            scale: 1, representationTypes: .thumbnail
+        )
+        let generator = QLThumbnailGenerator.shared
+        // A provider may stall or never call back after cancellation. Finish our
+        // wait independently so a visible tile can still use the download queue.
+        let images = AsyncStream<CGImage> { result in
+            generator.generateBestRepresentation(for: request) { representation, _ in
+                if let representation, representation.type == .thumbnail {
+                    result.yield(representation.cgImage)
+                }
+                result.finish()
+            }
+            let timeout = Task {
+                // Dense grids can have over 100 requests queued at the provider.
+                // Give those time to finish before attempting full-file reads.
+                try await Task.sleep(for: .seconds(15))
+                result.finish()
+            }
+            result.onTermination = { _ in timeout.cancel() }
+        }
+        for await image in images { return image }
+        generator.cancel(request)
+        return nil
     }
 
     public static func clearMemory() {
@@ -78,17 +140,27 @@ public enum Thumbnailer: Sendable {
         return thumbnail(of: src, maxPixel: maxPixel, fromFullImage: true)
     }
 
-    /// `maxPixel == nil` keeps every pixel. ImageIO's thumbnail API is used because
-    /// `CreateImageAtIndex` ignores orientation and lays portrait shots on their side.
-    private static func decode(from source: URL, maxPixel: Int?) -> CGImage? {
+    /// ImageIO's thumbnail API applies orientation. Its limit is a single longest
+    /// edge, so first fit the upright image to the two dimensions of the screen.
+    private static func decode(from source: URL, maxPixel: Int?, fitting pixels: CGSize? = nil) -> CGImage? {
         guard let src = CGImageSourceCreateWithURL(source as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
             return nil
         }
+        if let maxPixel { return thumbnail(of: src, maxPixel: maxPixel, fromFullImage: true) }
         let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
-        let pixelW = props?[kCGImagePropertyPixelWidth] as? Int ?? 0
-        let pixelH = props?[kCGImagePropertyPixelHeight] as? Int ?? 0
-        let native = max(pixelW, pixelH, 1)
-        return thumbnail(of: src, maxPixel: maxPixel ?? native, fromFullImage: true)
+        guard let width = props?[kCGImagePropertyPixelWidth] as? Int, width > 0,
+              let height = props?[kCGImagePropertyPixelHeight] as? Int, height > 0 else { return nil }
+        let orientation = props?[kCGImagePropertyOrientation] as? Int ?? 1
+        let rotated = (5...8).contains(orientation)
+        let native = max(width, height)
+        var limit = native
+        if let pixels {
+            let scale = min(pixels.width / CGFloat(rotated ? height : width),
+                            pixels.height / CGFloat(rotated ? width : height))
+            guard scale > 0 else { return nil }
+            limit = Int(ceil(CGFloat(native) * min(scale, 1)))
+        }
+        return thumbnail(of: src, maxPixel: limit, fromFullImage: true)
     }
 
     /// Without `fromFullImage`, ImageIO uses a preview embedded in the file when there is one.
@@ -113,14 +185,20 @@ public enum Thumbnailer: Sendable {
             let safe = key
                 .replacingOccurrences(of: "/", with: "_")
                 .replacingOccurrences(of: ":", with: "_")
-            file = dir.appendingPathComponent("\(safe).jpg")
+            file = dir.appendingPathComponent("\(safe).jpg", isDirectory: false)
             // Disk is per-event already. Memory was only keyed by row ID, so dump A’s
             // photo 1 was shown for dump B’s photo 1 after switching events.
             memoryKey = "\(dir.path)/\(safe)"
         }
+
+        var cloudPreview: CacheEntry {
+            let dir = file.deletingLastPathComponent().appendingPathComponent("cloud", isDirectory: true)
+            return CacheEntry(dir: dir, key: file.deletingPathExtension().lastPathComponent)
+        }
     }
 
     private static func readCache(_ entry: CacheEntry) -> NSImage? {
+        if let hit = ThumbMemory.shared.image(for: entry.memoryKey) { return hit }
         guard FileManager.default.fileExists(atPath: entry.file.path),
               let src = CGImageSourceCreateWithURL(entry.file as CFURL, nil),
               let cg = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary),
@@ -129,6 +207,15 @@ public enum Thumbnailer: Sendable {
         }
         let image = nsImage(cg)
         ThumbMemory.shared.store(image, for: entry.memoryKey)
+        return image
+    }
+
+    private static func cache(_ cg: CGImage, entry: CacheEntry?) -> NSImage {
+        let image = nsImage(cg)
+        if let entry {
+            ThumbMemory.shared.store(image, for: entry.memoryKey)
+            writeCache(cg, to: entry.file)
+        }
         return image
     }
 

@@ -61,7 +61,9 @@ public struct PhotoRecord: Codable, FetchableRecord, MutablePersistableRecord, I
     }
 
     public static func canonicalURL(root: URL, relative: String) -> URL {
-        relative.split(separator: "/").reduce(root) { $0.appendingPathComponent(String($1)) }
+        // Every catalog path points to a file. Avoid probing each parent directory
+        // on the File Provider volume while SwiftUI builds the grid.
+        root.appendingPathComponent(relative, isDirectory: false)
     }
 }
 

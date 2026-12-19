@@ -15,6 +15,37 @@ final class ThumbnailerTests: XCTestCase {
         XCTAssertLessThan(max(thumb.size.width, thumb.size.height), 300)
     }
 
+    func testFittedLoupeUsesDisplayPixelsAndKeepsZoomAtNativeSize() throws {
+        let file = try makeJPEG(width: 1800, height: 1200)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let bounds = CGSize(width: 1400, height: 600)
+        let fit = try XCTUnwrap(Thumbnailer.previewImage(from: file, fitting: bounds))
+        XCTAssertEqual(fit.size, CGSize(width: 900, height: 600))
+        let native = try XCTUnwrap(Thumbnailer.previewImage(from: file))
+        XCTAssertGreaterThanOrEqual(native.size.width, 1800)
+        let larger = CGSize(width: 8000, height: 6000)
+        let small = try XCTUnwrap(Thumbnailer.previewImage(from: file, fitting: larger))
+        XCTAssertEqual(small.size, native.size)
+    }
+
+    func testPortraitLoupeFitsAfterApplyingOrientation() throws {
+        let file = try makeJPEG(width: 1800, height: 1200, orientation: 8)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let bounds = CGSize(width: 1400, height: 600)
+        let fit = try XCTUnwrap(Thumbnailer.previewImage(from: file, fitting: bounds))
+        XCTAssertEqual(fit.size, CGSize(width: 400, height: 600))
+        let native = try XCTUnwrap(Thumbnailer.previewImage(from: file))
+        XCTAssertGreaterThanOrEqual(native.size.height, 1800)
+    }
+
+    func testCameraPreviewRejectsMissingOrTinyEmbeddedImages() throws {
+        for embedded in [false, true] {
+            let file = try makeJPEG(width: 1500, height: 1000, embedThumbnail: embedded)
+            defer { try? FileManager.default.removeItem(at: file) }
+            XCTAssertNil(Thumbnailer.cameraPreview(from: file))
+        }
+    }
+
     func testThumbnailIsCappedAndNeverFullSize() throws {
         let big = try makeJPEG(width: 2400, height: 1800)
         defer { try? FileManager.default.removeItem(at: big) }
@@ -76,6 +107,96 @@ final class ThumbnailerTests: XCTestCase {
         let tileAgain = await Thumbnailer.tile(from: a, cacheDir: dirA, key: "1", maxPixel: 64)
         let againA = try XCTUnwrap(tileAgain)
         XCTAssertEqual(againA.tiffRepresentation, fromA.tiffRepresentation)
+    }
+
+    func testCloudOnlyTileUsesProviderCacheUntilOriginalIsLocal() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let local = try makeJPEG(width: 800, height: 600)
+        defer {
+            try? FileManager.default.removeItem(at: local)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let small = try XCTUnwrap(Thumbnailer.tileImage(from: local, maxPixel: 128))
+        // No file exists at this URL. Only a provider thumbnail can succeed.
+        let placeholder = dir.appendingPathComponent("only-in-drive.ARW")
+        let key = "RAW/only-in-drive.ARW"
+        let first = await Thumbnailer.tile(
+            from: placeholder, cacheDir: dir, key: key, isDataless: { _ in true },
+            cloudThumbnail: { url, size in
+                XCTAssertEqual(url, placeholder)
+                XCTAssertEqual(size, Thumbnailer.gridPixel)
+                return small
+            }
+        )
+        XCTAssertEqual(first?.size.width, 128)
+        XCTAssertNil(Thumbnailer.memoryTile(cacheDir: dir, key: key))
+
+        Thumbnailer.clearMemory()
+        let second = await Thumbnailer.tile(
+            from: placeholder, cacheDir: dir, key: key, isDataless: { _ in true },
+            cloudThumbnail: { _, _ in XCTFail("Expected a disk hit"); return nil }
+        )
+        XCTAssertEqual(second?.size.width, 128)
+
+        let offline = await Thumbnailer.tile(
+            from: placeholder, cacheDir: dir, key: key, allowOriginalRead: false,
+            isDataless: { _ in false },
+            cloudThumbnail: { _, _ in XCTFail("Expected an offline preview"); return nil }
+        )
+        XCTAssertEqual(offline?.size.width, 128)
+
+        let upgraded = await Thumbnailer.tile(
+            from: local, cacheDir: dir, key: key, isDataless: { _ in false },
+            cloudThumbnail: { _, _ in XCTFail("Local files skip Quick Look"); return nil }
+        )
+        XCTAssertEqual(upgraded?.size.width, 256)
+        Thumbnailer.clearMemory()
+        let fullTile = await Thumbnailer.tile(
+            from: placeholder, cacheDir: dir, key: key,
+            isDataless: { _ in XCTFail("Expected cache hit before stat"); return true },
+            cloudThumbnail: { _, _ in XCTFail("Expected a full tile"); return nil }
+        )
+        XCTAssertEqual(fullTile?.size.width, 256)
+    }
+
+    func testMissingCloudThumbnailFallsBackOnlyWhenOriginalReadIsAllowed() async throws {
+        let original = try makeJPEG(width: 800, height: 600)
+        defer { try? FileManager.default.removeItem(at: original) }
+        let preview = await Thumbnailer.tile(
+            from: original, cacheDir: nil, key: "", allowOriginalRead: false,
+            isDataless: { _ in true }, cloudThumbnail: { _, _ in nil }
+        )
+        XCTAssertNil(preview)
+        let grid = await Thumbnailer.tile(
+            from: original, cacheDir: nil, key: "",
+            isDataless: { _ in true }, cloudThumbnail: { _, _ in nil }
+        )
+        XCTAssertEqual(grid?.size.width, 256)
+    }
+
+    func testCancelledCloudThumbnailCannotStartFallbackOrPopulateCache() async throws {
+        let original = try makeJPEG(width: 800, height: 600)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer {
+            try? FileManager.default.removeItem(at: original)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let started = OSAllocatedUnfairLock(initialState: false)
+        let request = Task {
+            await Thumbnailer.tile(
+                from: original, cacheDir: dir, key: "A", isDataless: { _ in true },
+                cloudThumbnail: { _, _ in
+                    started.withLock { $0 = true }
+                    try? await Task.sleep(for: .seconds(5))
+                    return nil
+                }
+            )
+        }
+        try await waitUntil { started.withLock { $0 } }
+        request.cancel()
+        let result = await request.value
+        XCTAssertNil(result)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.path))
     }
 
     /// A regular file counted as dataless would send every tile to the slow download lane.
@@ -173,7 +294,8 @@ final class ThumbnailerTests: XCTestCase {
         width: Int,
         height: Int,
         color: NSColor = .gray,
-        embedThumbnail: Bool = false
+        embedThumbnail: Bool = false,
+        orientation: Int = 1
     ) throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("big-\(UUID().uuidString).jpg")
         let image = NSImage(size: NSSize(width: width, height: height))
@@ -184,7 +306,10 @@ final class ThumbnailerTests: XCTestCase {
         var rect = NSRect(x: 0, y: 0, width: width, height: height)
         let cg = try XCTUnwrap(image.cgImage(forProposedRect: &rect, context: nil, hints: nil))
         let dest = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil))
-        CGImageDestinationAddImage(dest, cg, [kCGImageDestinationEmbedThumbnail: embedThumbnail] as CFDictionary)
+        CGImageDestinationAddImage(dest, cg, [
+            kCGImageDestinationEmbedThumbnail: embedThumbnail,
+            kCGImagePropertyOrientation: orientation
+        ] as CFDictionary)
         XCTAssertTrue(CGImageDestinationFinalize(dest))
         return url
     }

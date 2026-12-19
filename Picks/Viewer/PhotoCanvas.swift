@@ -1,23 +1,33 @@
 import AppKit
+import PicksCore
 import SwiftUI
 
 struct PhotoCanvas: View {
     let url: URL?
+    let cacheDir: URL?
+    let cacheKey: String
+    @Binding var cloudState: CloudFileState
     @Binding var zoom: ZoomSession
-    var cursor: CGPoint
 
+    @Environment(\.displayScale) private var displayScale
     @State private var image: NSImage?
-    @State private var loadID = UUID()
+    @State private var preview: NSImage?
     @State private var dragOrigin: CGSize?
+    @State private var rendering = false
 
     var body: some View {
         GeometryReader { geo in
             let viewport = geo.size
+            let pixels = zoom.isZoomed ? nil : CGSize(
+                width: ceil(viewport.width * displayScale),
+                height: ceil(viewport.height * displayScale)
+            )
             ZStack {
                 if let image {
-                    Image(nsImage: image)
+                    // Reuse the small first frame for the blurred letterbox.
+                    Image(nsImage: preview ?? image)
                         .resizable()
-                        .interpolation(.high)
+                        .interpolation(.low)
                         .scaledToFill()
                         .frame(width: viewport.width + 48, height: viewport.height + 48)
                         .blur(radius: 28)
@@ -34,18 +44,23 @@ struct PhotoCanvas: View {
                         .scaleEffect(zoom.scale, anchor: .center)
                         .offset(zoom.pan)
                         .animation(.easeOut(duration: 0.14), value: zoom.step)
-                } else {
-                    ProgressView().tint(Theme.gold)
+                } else if let url {
+                    placeholder(for: url, viewport: viewport)
                 }
             }
             .frame(width: viewport.width, height: viewport.height)
             .clipped()
+            .overlay(alignment: .bottomTrailing) {
+                if image != nil, rendering {
+                    ProgressView().controlSize(.small).tint(Theme.gold).padding(12)
+                } else if image != nil, cloudState == .missing {
+                    Text("Original unavailable").padding(6).background(.regularMaterial)
+                }
+            }
             .contentShape(Rectangle())
             .gesture(panGesture(viewport: viewport, imageSize: image?.size ?? viewport))
             .simultaneousGesture(pinchGesture(viewport: viewport, imageSize: image?.size ?? viewport))
-            .onAppear { report(viewport: viewport) }
             .onChange(of: viewport) { _, new in
-                report(viewport: new)
                 zoom.clamp(viewport: new, imageSize: image?.size ?? new)
             }
             .onChange(of: image?.size) { _, _ in
@@ -53,11 +68,37 @@ struct PhotoCanvas: View {
                     zoom.clamp(viewport: viewport, imageSize: image.size)
                 }
             }
-            .task(id: url?.path) {
-                await loadFull()
+            .task(id: pixels) {
+                if let pixels, pixels.width <= 0 || pixels.height <= 0 { return }
+                await load(fitting: pixels)
             }
             .preference(key: ViewportPreference.self, value: viewport)
             .preference(key: ImageSizePreference.self, value: image?.size ?? .zero)
+        }
+    }
+
+    private func placeholder(for url: URL, viewport: CGSize) -> some View {
+        ZStack {
+            if let preview {
+                Image(nsImage: preview)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: viewport.width, height: viewport.height)
+            }
+            if cloudState == .missing {
+                Label("Original unavailable", systemImage: "exclamationmark.triangle")
+                    .padding(8)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+            } else {
+                ProgressView().tint(Theme.gold)
+            }
+        }
+        .task(id: url) {
+            // A slow preview must never delay or replace the full image.
+            let tile = await Thumbnailer.tile(
+                from: url, cacheDir: cacheDir, key: cacheKey, allowOriginalRead: false
+            )
+            if !Task.isCancelled, image == nil { preview = tile }
         }
     }
 
@@ -89,31 +130,27 @@ struct PhotoCanvas: View {
             }
     }
 
-    private func report(viewport: CGSize) {
-        _ = viewport
-    }
-
     @MainActor
-    private func loadFull() async {
-        guard let url else {
-            image = nil
-            return
+    private func load(fitting pixels: CGSize?) async {
+        guard let url else { return }
+        let remote = await PhotoLoader.isRemote(url)
+        guard !Task.isCancelled else { return }
+        cloudState = remote ? .downloading : .local
+        rendering = true
+        let firstFrame: ((NSImage) -> Void)? = image == nil ? { embedded in
+            preview = embedded
+            image = embedded
+        } : nil
+        let rendered = await PhotoLoader.image(
+            at: url, remote: remote, fitting: pixels, firstFrame: firstFrame
+        )
+        guard !Task.isCancelled else { return }
+        if let rendered {
+            if pixels == nil, preview == nil { preview = image }
+            image = rendered
         }
-        let id = UUID()
-        loadID = id
-        // Paint a small thumb first so flipping photos stays instant.
-        let preview = await Task.detached(priority: .utility) {
-            PhotoLoader.cheapThumb(at: url, maxPixel: 512)
-        }.value
-        if loadID == id, image == nil, let preview {
-            image = preview
-        }
-        let full = await Task.detached(priority: .userInitiated) {
-            PhotoLoader.fullImage(at: url)
-        }.value
-        if loadID == id {
-            image = full ?? preview
-        }
+        rendering = false
+        cloudState = rendered == nil ? .missing : .local
     }
 }
 

@@ -23,6 +23,7 @@ final class AppModel {
     var eventID: String?
     var eventName: String = ""
     var rootURL: URL?
+    private(set) var thumbCacheDir: URL?
     var accessing = false
 
     var db: DatabaseQueue?
@@ -60,7 +61,6 @@ final class AppModel {
     var ceremonyCards: [CeremonyStats] = []
     var showingExport = false
     var exportCopied = false
-    var cloudState: CloudFileState = .local
     var showGrid = false
     var gridColumns: Int = {
         let n = UserDefaults.standard.integer(forKey: "picks.gridColumns")
@@ -107,6 +107,8 @@ final class AppModel {
         eventID = id
         eventName = url.lastPathComponent
         rootURL = url
+        // Resolve the per-event directories once, outside SwiftUI's tile bodies.
+        thumbCacheDir = try? SupportPaths.thumbsDirectory(eventID: id)
         Thumbnailer.clearMemory()
 
         do {
@@ -169,8 +171,6 @@ final class AppModel {
         }
         marks = try markStore?.marksByPhoto() ?? [:]
         try reloadPhotos(restorePk: session.lastPhotoPk)
-        refreshHome()
-        refreshCloud()
     }
 
     func reloadPhotos(restorePk: Int64? = nil) throws {
@@ -197,7 +197,6 @@ final class AppModel {
         }
         persistSession()
         refreshHome()
-        refreshCloud()
     }
 
     func setCeremony(_ name: String) {
@@ -226,7 +225,6 @@ final class AppModel {
         guard !photos.isEmpty else { return }
         index = min(max(0, index + delta), photos.count - 1)
         persistSession()
-        refreshCloud()
     }
 
     func space() {
@@ -455,11 +453,6 @@ final class AppModel {
         return PhotoRecord.canonicalURL(root: rootURL, relative: photo.canonicalPath)
     }
 
-    var thumbCacheDir: URL? {
-        guard let eventID else { return nil }
-        return try? SupportPaths.thumbsDirectory(eventID: eventID)
-    }
-
     var ceremonyShortlistCount: Int {
         ceremonyCards
             .filter { $0.ceremony == ceremony && (styleFilter.isEmpty || $0.style == styleFilter) }
@@ -517,20 +510,6 @@ final class AppModel {
         if let i = photos.firstIndex(where: { $0.id == photo.id }) {
             index = i
             persistSession()
-            refreshCloud()
-        }
-    }
-
-    func refreshCloud() {
-        guard let photo = current, let url = canonicalURL(for: photo) else {
-            cloudState = .missing
-            return
-        }
-        let state = CloudFile.state(of: url)
-        if state == .remote {
-            cloudState = CloudFile.requestDownload(url)
-        } else {
-            cloudState = state
         }
     }
 
@@ -591,6 +570,7 @@ final class AppModel {
         route = .open
         db = nil
         markStore = nil
+        thumbCacheDir = nil
         photos = []
         undos = []
         toast = ""

@@ -97,26 +97,22 @@ public enum PhotoQuery {
             if !style.isEmpty {
                 request = request.filter(Column("style") == style)
             }
-            let photos = try request
-                .order(Column("photoID"))
-                .fetchAll(db)
-            let marks = Dictionary(uniqueKeysWithValues: try MarkRecord.fetchAll(db).map { ($0.photoPk, $0) })
-            return photos.filter { photo in
-                guard let pk = photo.id else { return false }
-                let mark = marks[pk]
-                let shortlisted = mark?.shortlisted ?? false
-                let passed = mark?.passed ?? false
-                switch view {
-                case .shortlist:
-                    return shortlisted
-                case .all:
-                    switch filter {
-                    case .everything: return true
-                    case .left: return !shortlisted && !passed
-                    case .passed: return passed && !shortlisted
-                    }
-                }
+            // Keep marks in a SQL subquery so only visible photos are decoded.
+            let markedIDs = MarkRecord.select(Column("photoPk"))
+            let shortlisted = Column("shortlisted") == true
+            let passed = Column("passed") == true
+            switch (view, filter) {
+            case (.shortlist, _):
+                request = request.filter(markedIDs.filter(shortlisted).contains(Column("id")))
+            case (.all, .left):
+                // Includes both unmarked photos and those with only a note.
+                request = request.filter(!markedIDs.filter(shortlisted || passed).contains(Column("id")))
+            case (.all, .passed):
+                request = request.filter(markedIDs.filter(passed && !shortlisted).contains(Column("id")))
+            case (.all, .everything):
+                break
             }
+            return try request.order(Column("photoID")).fetchAll(db)
         }
     }
 

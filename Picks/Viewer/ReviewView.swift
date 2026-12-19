@@ -11,6 +11,7 @@ struct ReviewView: View {
     @State private var monitor: Any?
     @State private var overlay: FieldOverlay = .none
     @State private var overlayText = ""
+    @State private var cloudState: CloudFileState = .local
     @FocusState private var overlayFocused: Bool
 
     private enum FieldOverlay {
@@ -25,6 +26,16 @@ struct ReviewView: View {
                 VStack(spacing: 0) {
                     chromeHeader
                     GridView()
+                        .task(id: model.current?.tileID) {
+                            // Moving the grid selection should never open the original.
+                            guard let photo = model.current, let url = model.canonicalURL(for: photo) else {
+                                cloudState = .missing
+                                return
+                            }
+                            let remote = await PhotoLoader.isRemote(url)
+                            guard !Task.isCancelled else { return }
+                            cloudState = remote ? .remote : .local
+                        }
                     if overlay != .none { overlayField.padding(.horizontal, 8).padding(.vertical, 4) }
                     keys
                         .padding(.vertical, 3)
@@ -37,9 +48,12 @@ struct ReviewView: View {
                         Theme.photoWell
                         PhotoCanvas(
                             url: model.current.flatMap { model.canonicalURL(for: $0) },
-                            zoom: $zoom,
-                            cursor: zoomAnchor
+                            cacheDir: model.thumbCacheDir,
+                            cacheKey: model.current?.canonicalPath ?? "",
+                            cloudState: $cloudState,
+                            zoom: $zoom
                         )
+                        .id(model.current?.tileID)
                         if model.current == nil { emptyState }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -184,8 +198,8 @@ struct ReviewView: View {
                         .lineLimit(1)
                         .frame(maxWidth: 220, alignment: .leading)
                 }
-                if model.cloudState == .remote || model.cloudState == .downloading {
-                    Text(model.cloudState == .downloading ? "LOADING" : "CLOUD")
+                if cloudState == .remote || cloudState == .downloading {
+                    Text(cloudState == .downloading ? "LOADING" : "CLOUD")
                         .font(.system(size: 10, weight: .semibold))
                         .tracking(0.5)
                         .padding(.horizontal, 6)
@@ -272,14 +286,14 @@ struct ReviewView: View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal) {
                 LazyHStack(spacing: 3, pinnedViews: []) {
-                    ForEach(Array(model.photos.enumerated()), id: \.element.tileID) { i, photo in
-                        stripTile(i: i, photo: photo)
+                    ForEach(model.photos, id: \.tileID) { photo in
+                        stripTile(photo)
                             .id(photo.tileID)
                     }
                 }
             }
             .scrollIndicators(.hidden)
-            .onChange(of: model.index) { _, _ in
+            .onChange(of: model.index, initial: true) { _, _ in
                 if let id = model.current?.tileID {
                     proxy.scrollTo(id, anchor: .center)
                 }
@@ -290,12 +304,11 @@ struct ReviewView: View {
         .background(.regularMaterial)
     }
 
-    private func stripTile(i: Int, photo: PhotoRecord) -> some View {
-        let on = i == model.index
+    private func stripTile(_ photo: PhotoRecord) -> some View {
+        let on = photo.id == model.current?.id
         let starred = model.isShortlisted(photo)
         return Button {
-            model.index = i
-            model.persistSession()
+            model.selectPhoto(photo)
         } label: {
             ZStack(alignment: .topTrailing) {
                 ThumbView(

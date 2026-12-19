@@ -3,6 +3,45 @@ import XCTest
 @testable import PicksCore
 
 final class MarkStoreTests: XCTestCase {
+    func testVisiblePhotosPreservesScopeOrderAndShortlistPriority() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("picks-visible-\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let db = try Catalog.open(at: url)
+        try db.write { db in
+            func add(_ id: String, ceremony: String = "01", style: String = "Candid",
+                     hidden: Bool = false, shortlisted: Bool = false, passed: Bool = false,
+                     note: String? = nil) throws {
+                var photo = PhotoRecord(
+                    photoID: id, ceremony: ceremony, style: style, camera: "A",
+                    canonicalPath: "\(ceremony)/\(id).jpg", canonicalKind: "jpeg", hiddenDup: hidden)
+                try photo.insert(db)
+                if shortlisted || passed || note != nil {
+                    try MarkRecord(photoPk: XCTUnwrap(photo.id), shortlisted: shortlisted,
+                                   passed: passed, note: note).insert(db)
+                }
+            }
+            try add("F", shortlisted: true, passed: true)
+            try add("E", passed: true)
+            try add("D", note: "Review later")
+            try add("C")
+            try add("B", style: "Traditional", shortlisted: true)
+            try add("A", shortlisted: true)
+            try add("H", hidden: true, shortlisted: true)
+            try add("X", ceremony: "02", shortlisted: true)
+        }
+
+        func ids(_ view: ReviewViewMode, _ filter: AllFilter, style: String = "") throws -> [String] {
+            try PhotoQuery.visiblePhotos(db: db, ceremony: "01", style: style, view: view, filter: filter)
+                .map(\.photoID)
+        }
+        XCTAssertEqual(try ids(.all, .everything), ["A", "B", "C", "D", "E", "F"])
+        XCTAssertEqual(try ids(.all, .left), ["C", "D"])
+        XCTAssertEqual(try ids(.all, .passed), ["E"])
+        XCTAssertEqual(try ids(.shortlist, .left), ["A", "B", "F"])
+        XCTAssertEqual(try ids(.shortlist, .passed, style: "Candid"), ["A", "F"])
+    }
+
     func testLeftFilterHidesShortlistedAndPassed() throws {
         let db = try Catalog.open(at: FileManager.default.temporaryDirectory
             .appendingPathComponent("picks-marks-\(UUID().uuidString).sqlite"))
