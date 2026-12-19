@@ -7,7 +7,16 @@ import UniformTypeIdentifiers
 
 /// Small stills for grid / filmstrip. Never returns a full-resolution original.
 public enum Thumbnailer: Sendable {
+    /// Base size for the filmstrip, covers and fast placeholders.
     public static let gridPixel = 256
+
+    /// The grid crops to 4:3. Round up in physical pixels so resizing doesn't
+    /// create a new cache entry for every point of window width.
+    public static func gridTarget(size: CGSize, displayScale: CGFloat) -> CGSize {
+        let width = max(size.width, size.height * 4 / 3) * displayScale
+        let bucket = min(2048, max(128, ceil(width / 128) * 128))
+        return CGSize(width: bucket, height: bucket * 3 / 4)
+    }
 
     public static func thumbnail(from source: URL, maxPixel: Int = gridPixel) -> NSImage? {
         decode(from: source, maxPixel: maxPixel).map(nsImage)
@@ -35,9 +44,10 @@ public enum Thumbnailer: Sendable {
 
     /// A tile that is already in memory, so a tile scrolling back into view shows at once
     /// instead of blanking first.
-    public static func memoryTile(cacheDir: URL, key: String) -> NSImage? {
+    public static func memoryTile(cacheDir: URL, key: String, covering pixels: CGSize? = nil) -> NSImage? {
         guard !key.isEmpty else { return nil }
-        return ThumbMemory.shared.image(for: CacheEntry(dir: cacheDir, key: key).memoryKey)
+        let entry = CacheEntry(dir: cacheDir, key: key, covering: pixels)
+        return ThumbMemory.shared.image(for: entry.memoryKey)
     }
 
     /// Opening a placeholder with ImageIO can download the entire RAW. Ask the File
@@ -47,10 +57,12 @@ public enum Thumbnailer: Sendable {
         cacheDir: URL?,
         key: String,
         maxPixel: Int = gridPixel,
-        allowOriginalRead: Bool = true
+        allowOriginalRead: Bool = true,
+        covering pixels: CGSize? = nil,
+        placeholder: (@MainActor @Sendable (NSImage) -> Void)? = nil
     ) async -> NSImage? {
         await tile(from: source, cacheDir: cacheDir, key: key, maxPixel: maxPixel,
-                   allowOriginalRead: allowOriginalRead,
+                   allowOriginalRead: allowOriginalRead, covering: pixels, placeholder: placeholder,
                    isDataless: CloudFile.isDataless, cloudThumbnail: quickLookThumbnail)
     }
 
@@ -60,18 +72,26 @@ public enum Thumbnailer: Sendable {
         key: String,
         maxPixel: Int = gridPixel,
         allowOriginalRead: Bool = true,
+        covering pixels: CGSize? = nil,
+        placeholder: (@MainActor @Sendable (NSImage) -> Void)? = nil,
         isDataless: @Sendable (URL) -> Bool,
         cloudThumbnail: @Sendable (URL, Int) async -> CGImage?
     ) async -> NSImage? {
         guard !Task.isCancelled else { return nil }
-        let entry = key.isEmpty ? nil : cacheDir.map { CacheEntry(dir: $0, key: key) }
+        let dir = key.isEmpty ? nil : cacheDir
+        let entry = dir.map { CacheEntry(dir: $0, key: key, covering: pixels) }
         if let entry, let hit = readCache(entry) { return hit }
 
+        // An existing 256px tile can fill a gap while a local grid tile decodes.
+        // It must never count as a full-size hit for a Retina cell.
+        let base = pixels == nil ? entry : dir.map { CacheEntry(dir: $0, key: key) }
+        let small = pixels == nil ? nil : base.flatMap(readCache)
         let remote = isDataless(source)
         if remote || !allowOriginalRead {
+            if let small { return small }
             // Drive can return a smaller, cropped preview. Keep it separate so that
             // once the original is on disk, the next request makes a proper tile.
-            let preview = entry?.cloudPreview
+            let preview = base?.cloudPreview
             if let preview, let hit = readCache(preview) { return hit }
             guard remote, !Task.isCancelled else { return nil }
             if let cg = await cloudThumbnail(source, maxPixel) {
@@ -83,11 +103,12 @@ public enum Thumbnailer: Sendable {
         // The loupe is already opening the original in parallel. A placeholder
         // there should never trigger a second read or delay the full image.
         guard allowOriginalRead, !Task.isCancelled else { return nil }
+        if let small, let placeholder { await placeholder(small) }
         let lane = remote ? ThumbQueue.downloads : ThumbQueue.decodes
         return await lane.run { () -> NSImage? in
             if let entry, let hit = ThumbMemory.shared.image(for: entry.memoryKey) { return hit }
-            guard let cg = tileImage(from: source, maxPixel: maxPixel) else {
-                return entry.flatMap { readCache($0.cloudPreview) }
+            guard let cg = tileImage(from: source, maxPixel: maxPixel, covering: pixels) else {
+                return small ?? base.flatMap { readCache($0.cloudPreview) }
             }
             return cache(cg, entry: entry)
         }
@@ -129,15 +150,16 @@ public enum Thumbnailer: Sendable {
     /// times faster than developing the RAW (12 ms vs 120 ms for a 25 MB Sony ARW). A
     /// camera JPEG's own embedded thumbnail is only ~160 px, so anything smaller than the
     /// tile is decoded from the full image instead.
-    static func tileImage(from source: URL, maxPixel: Int) -> CGImage? {
+    static func tileImage(from source: URL, maxPixel: Int, covering pixels: CGSize? = nil) -> CGImage? {
         guard let src = CGImageSourceCreateWithURL(source as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
             return nil
         }
-        if let embedded = thumbnail(of: src, maxPixel: maxPixel, fromFullImage: false),
-           max(embedded.width, embedded.height) >= maxPixel {
+        let limit = pixels.flatMap { pixelLimit(of: src, pixels: $0, fill: true) } ?? maxPixel
+        if let embedded = thumbnail(of: src, maxPixel: limit, fromFullImage: false),
+           max(embedded.width, embedded.height) >= limit - 1 {
             return embedded
         }
-        return thumbnail(of: src, maxPixel: maxPixel, fromFullImage: true)
+        return thumbnail(of: src, maxPixel: limit, fromFullImage: true)
     }
 
     /// ImageIO's thumbnail API applies orientation. Its limit is a single longest
@@ -146,21 +168,23 @@ public enum Thumbnailer: Sendable {
         guard let src = CGImageSourceCreateWithURL(source as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
             return nil
         }
-        if let maxPixel { return thumbnail(of: src, maxPixel: maxPixel, fromFullImage: true) }
+        guard let limit = maxPixel ?? pixelLimit(of: src, pixels: pixels, fill: false) else { return nil }
+        return thumbnail(of: src, maxPixel: limit, fromFullImage: true)
+    }
+
+    private static func pixelLimit(of src: CGImageSource, pixels: CGSize?, fill: Bool) -> Int? {
         let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
         guard let width = props?[kCGImagePropertyPixelWidth] as? Int, width > 0,
               let height = props?[kCGImagePropertyPixelHeight] as? Int, height > 0 else { return nil }
         let orientation = props?[kCGImagePropertyOrientation] as? Int ?? 1
         let rotated = (5...8).contains(orientation)
         let native = max(width, height)
-        var limit = native
-        if let pixels {
-            let scale = min(pixels.width / CGFloat(rotated ? height : width),
-                            pixels.height / CGFloat(rotated ? width : height))
-            guard scale > 0 else { return nil }
-            limit = Int(ceil(CGFloat(native) * min(scale, 1)))
-        }
-        return thumbnail(of: src, maxPixel: limit, fromFullImage: true)
+        guard let pixels else { return native }
+        let x = pixels.width / CGFloat(rotated ? height : width)
+        let y = pixels.height / CGFloat(rotated ? width : height)
+        let scale = fill ? max(x, y) : min(x, y)
+        guard scale > 0 else { return nil }
+        return Int(ceil(CGFloat(native) * min(scale, 1)))
     }
 
     /// Without `fromFullImage`, ImageIO uses a preview embedded in the file when there is one.
@@ -181,7 +205,10 @@ public enum Thumbnailer: Sendable {
         let file: URL
         let memoryKey: String
 
-        init(dir: URL, key: String) {
+        init(dir: URL, key: String, covering pixels: CGSize? = nil) {
+            let dir = pixels.map {
+                dir.appendingPathComponent("grid-\(Int($0.width))x\(Int($0.height))", isDirectory: true)
+            } ?? dir
             let safe = key
                 .replacingOccurrences(of: "/", with: "_")
                 .replacingOccurrences(of: ":", with: "_")
@@ -222,7 +249,7 @@ public enum Thumbnailer: Sendable {
     private static func writeCache(_ cg: CGImage, to file: URL) {
         let data = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else { return }
-        CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: 0.7] as CFDictionary)
+        CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: 0.88] as CFDictionary)
         guard CGImageDestinationFinalize(dest) else { return }
         try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? (data as Data).write(to: file, options: .atomic)
@@ -329,11 +356,12 @@ final class ThumbMemory: @unchecked Sendable {
     private let cache = NSCache<NSString, NSImage>()
     private init() {
         cache.countLimit = 400
-        cache.totalCostLimit = 80 * 1024 * 1024
+        cache.totalCostLimit = 160 * 1024 * 1024
     }
     func image(for key: String) -> NSImage? { cache.object(forKey: key as NSString) }
     func store(_ image: NSImage, for key: String) {
-        cache.setObject(image, forKey: key as NSString)
+        let bytes = Int(image.size.width * image.size.height) * 4
+        cache.setObject(image, forKey: key as NSString, cost: bytes)
     }
     func removeAll() { cache.removeAllObjects() }
 }

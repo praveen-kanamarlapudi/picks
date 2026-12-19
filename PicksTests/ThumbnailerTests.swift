@@ -53,6 +53,68 @@ final class ThumbnailerTests: XCTestCase {
         XCTAssertLessThanOrEqual(max(thumb.size.width, thumb.size.height), 256 + 1)
     }
 
+    func testGridTargetUsesDisplayScaleAndStableSizeBuckets() {
+        let size = CGSize(width: 286, height: 214.5)
+        let retina = Thumbnailer.gridTarget(size: size, displayScale: 2)
+        XCTAssertEqual(retina, CGSize(width: 640, height: 480))
+        XCTAssertEqual(Thumbnailer.gridTarget(size: CGSize(width: 287, height: 215), displayScale: 2), retina)
+        XCTAssertLessThan(Thumbnailer.gridTarget(size: size, displayScale: 1).width, retina.width)
+    }
+
+    func testGridUpgradesFilmstripAndSmallerGridCacheInBothOrientations() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let target = CGSize(width: 640, height: 480)
+        let larger = CGSize(width: 1024, height: 768)
+        for orientation in [1, 8] {
+            let file = try makeJPEG(width: 1800, height: 1200, orientation: orientation)
+            defer { try? FileManager.default.removeItem(at: file) }
+            let key = file.lastPathComponent
+            let small = await Thumbnailer.tile(from: file, cacheDir: dir, key: key)
+            XCTAssertLessThan(try XCTUnwrap(small).size.width, target.width)
+            XCTAssertNil(Thumbnailer.memoryTile(cacheDir: dir, key: key, covering: target))
+
+            let grid = await Thumbnailer.tile(from: file, cacheDir: dir, key: key, covering: target)
+            let expected = orientation == 8 ? CGSize(width: 640, height: 960) : CGSize(width: 720, height: 480)
+            XCTAssertEqual(grid?.size, expected)
+            XCTAssertEqual(Thumbnailer.memoryTile(cacheDir: dir, key: key, covering: target)?.size, expected)
+            XCTAssertEqual(Thumbnailer.memoryTile(cacheDir: dir, key: key)?.size, small?.size)
+
+            Thumbnailer.clearMemory()
+            let resized = await Thumbnailer.tile(from: file, cacheDir: dir, key: key, covering: larger)
+            let newSize = try XCTUnwrap(resized).size
+            XCTAssertGreaterThanOrEqual(newSize.width, larger.width)
+            XCTAssertGreaterThanOrEqual(newSize.height, larger.height)
+
+            try FileManager.default.removeItem(at: file)
+            Thumbnailer.clearMemory()
+            let cached = await Thumbnailer.tile(from: file, cacheDir: dir, key: key, covering: target)
+            XCTAssertEqual(cached?.size, expected)
+        }
+    }
+
+    func testGridReplacesCloudPreviewAfterDownload() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let file = try makeJPEG(width: 1800, height: 1200, orientation: 8)
+        defer {
+            try? FileManager.default.removeItem(at: dir)
+            try? FileManager.default.removeItem(at: file)
+        }
+        let small = try XCTUnwrap(Thumbnailer.tileImage(from: file, maxPixel: 128))
+        let target = CGSize(width: 640, height: 480)
+        let remote = await Thumbnailer.tile(
+            from: file, cacheDir: dir, key: "A", covering: target,
+            isDataless: { _ in true }, cloudThumbnail: { _, _ in small }
+        )
+        XCTAssertEqual(remote?.size.height, 128)
+        XCTAssertNil(Thumbnailer.memoryTile(cacheDir: dir, key: "A", covering: target))
+        let local = await Thumbnailer.tile(
+            from: file, cacheDir: dir, key: "A", covering: target,
+            isDataless: { _ in false }, cloudThumbnail: { _, _ in XCTFail("Original is local"); return nil }
+        )
+        XCTAssertEqual(local?.size, CGSize(width: 640, height: 960))
+    }
+
     /// Camera JPEGs carry a ~160 px thumbnail. A tile must not use it and come out blurry.
     func testTileIgnoresEmbeddedThumbnailSmallerThanTheTile() throws {
         let url = try makeJPEG(width: 2400, height: 1800, embedThumbnail: true)

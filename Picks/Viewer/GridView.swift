@@ -52,7 +52,8 @@ struct GridView: View {
                 ThumbView(
                     url: model.canonicalURL(for: photo),
                     cacheKey: photo.canonicalPath,
-                    cacheDir: model.thumbCacheDir
+                    cacheDir: model.thumbCacheDir,
+                    isGrid: true
                 )
 
                 if starred {
